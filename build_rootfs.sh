@@ -12,7 +12,8 @@
 # 自定义 busybox 配置存放在 <脚本目录>/config/*.config，构建时交互选择其一；
 # 不选择（或非交互且未设 BB_CONFIG）时使用 defconfig + 默认裁剪。
 #
-# 产物: <脚本目录>/rootfs_rv64.cpio.gz 与 <脚本目录>/rootfs_rv32.cpio.gz
+# 产物: rootfs_rv64/rv32.cpio.gz（最小运行）
+#       rootfs_rv64/rv32_debuginfo.tar.gz（调试信息包：路径镜像 + .build-id 双布局，供 gdb/perf 符号化）
 
 set -e
 
@@ -35,12 +36,14 @@ check_tool() {
 for t in curl bzip2 cpio gzip make; do check_tool "$t"; done
 # 检查交叉编译器是否存在（兼容 PATH 中的简单前缀和绝对路径前缀）
 for cc in "$CROSS_COMPILE_64" "$CROSS_COMPILE_32"; do
-    if ! command -v "${cc}gcc" >/dev/null 2>&1; then
-        die "交叉编译器不存在: ${cc}gcc
+    for tool in gcc objcopy strip readelf; do
+        if ! command -v "${cc}${tool}" >/dev/null 2>&1; then
+            die "交叉工具不存在: ${cc}${tool}
   请安装 RISC-V 交叉工具链，或通过环境变量 CROSS_COMPILE_64 / CROSS_COMPILE_32 指定编译器前缀（可为绝对路径），例如:
   CROSS_COMPILE_64=/path/to/bin/riscv64-unknown-linux-gnu- \\
   CROSS_COMPILE_32=/path/to/bin/riscv32-unknown-linux-gnu- ./build_rootfs.sh"
-    fi
+        fi
+    done
 done
 
 # ============================================================
@@ -203,6 +206,39 @@ EOF
     chmod +x "$ROOTFS/init"
 }
 
+split_debug() { # split_debug <arch> <编译器前缀> <构建目录> <rootfs目录>
+    local ARCH=$1 CC=$2 BUILD=$3 ROOTFS=$4
+    local DBG="$SCRIPT_DIR/debug_$ARCH"
+    local SRC="$BUILD/busybox_unstripped"
+    local DST="$ROOTFS/bin/busybox"
+
+    if [ ! -f "$SRC" ]; then
+        log "[$ARCH] 警告: 未找到 busybox_unstripped，跳过调试信息分离"
+        return
+    fi
+
+    rm -rf "$DBG"
+    mkdir -p "$DBG/bin"
+    # 1) 从 unstripped 提取调试信息（路径镜像布局，供 gdb debuglink 查找）
+    "${CC}objcopy" --only-keep-debug "$SRC" "$DBG/bin/busybox" \
+        || die "[$ARCH] objcopy --only-keep-debug 失败"
+    # 2) rootfs 内二进制重置为 unstripped 再 strip（保留 build-id），挂 debuglink
+    cp "$SRC" "$DST"
+    "${CC}strip" "$DST"
+    "${CC}objcopy" --add-gnu-debuglink="$DBG/bin/busybox" "$DST" \
+        || die "[$ARCH] add-gnu-debuglink 失败"
+    # 3) .build-id 索引布局（gdb/perf 按 build-id 查找）
+    local id
+    id=$("${CC}readelf" -n "$DST" | awk '/Build ID:/{print $NF}')
+    if [ -n "$id" ]; then
+        mkdir -p "$DBG/.build-id/${id:0:2}"
+        cp "$DBG/bin/busybox" "$DBG/.build-id/${id:0:2}/${id:2}.debug"
+        log "[$ARCH] busybox build-id: $id"
+    else
+        log "[$ARCH] 警告: 二进制无 build-id，未生成 .build-id 索引"
+    fi
+}
+
 build_rootfs() { # build_rootfs <rv32|rv64> <交叉编译器前缀> [额外CFLAGS]
     local ARCH=$1 CC_PREFIX=$2 EXTRA_CFLAGS=$3
     local BUILDDIR="$TMP_ROOT/busybox-build-$ARCH"
@@ -242,6 +278,20 @@ build_rootfs() { # build_rootfs <rv32|rv64> <交叉编译器前缀> [额外CFLAG
         # 链接阶段也需要 arch/abi 标志，否则 multilib 工具链默认按 64 位仿真链接
         sed -i "s|^CONFIG_EXTRA_LDFLAGS=.*|CONFIG_EXTRA_LDFLAGS=\"$EXTRA_CFLAGS\"|" "$CONF"
     fi
+    # 强制链接生成 build-id，供调试信息分离与 gdb/perf 按 build-id 查找
+    local cur_ld cur_c
+    cur_ld=$(sed -n 's/^CONFIG_EXTRA_LDFLAGS="\(.*\)"/\1/p' "$CONF")
+    case "$cur_ld" in
+        *--build-id*) ;;
+        "")  sed -i 's|^CONFIG_EXTRA_LDFLAGS=.*|CONFIG_EXTRA_LDFLAGS="-Wl,--build-id"|' "$CONF" ;;
+        *)   sed -i "s|^CONFIG_EXTRA_LDFLAGS=.*|CONFIG_EXTRA_LDFLAGS=\"$cur_ld -Wl,--build-id\"|" "$CONF" ;;
+    esac
+    # busybox 默认不带 -g，追加以生成行号级调试信息（将分离进 debug 包）
+    cur_c=$(sed -n 's/^CONFIG_EXTRA_CFLAGS="\(.*\)"/\1/p' "$CONF")
+    case " $cur_c " in
+        *" -g "*) ;;
+        *)  sed -i "s|^CONFIG_EXTRA_CFLAGS=.*|CONFIG_EXTRA_CFLAGS=\"$cur_c -g\"|" "$CONF" ;;
+    esac
 
     yes "" | make -C "$SRC_DIR" O="$BUILDDIR" oldconfig >/dev/null 2>&1 || true
 
@@ -256,14 +306,22 @@ build_rootfs() { # build_rootfs <rv32|rv64> <交叉编译器前缀> [额外CFLAG
     log "==== [$ARCH] 生成 rootfs 骨架 ===="
     gen_skeleton "$ROOTFS"
 
+    log "==== [$ARCH] 分离调试信息 (build-id + gnu_debuglink) ===="
+    split_debug "$ARCH" "$CC_PREFIX" "$BUILDDIR" "$ROOTFS"
+
     log "==== [$ARCH] 打包 $OUT ===="
     ( cd "$ROOTFS" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | gzip -9 > "$OUT" )
     log "[$ARCH] 完成: $OUT ($(du -h "$OUT" | cut -f1))，busybox: $(file -b "$ROOTFS/bin/busybox" | cut -d, -f1-3)"
+
+    log "==== [$ARCH] 打包调试信息包 ===="
+    tar czf "$SCRIPT_DIR/rootfs_${ARCH}_debuginfo.tar.gz" -C "$SCRIPT_DIR/debug_$ARCH" . \
+        || die "[$ARCH] 调试信息打包失败"
+    log "[$ARCH] 调试包: $SCRIPT_DIR/rootfs_${ARCH}_debuginfo.tar.gz ($(du -h "$SCRIPT_DIR/rootfs_${ARCH}_debuginfo.tar.gz" | cut -f1))"
 }
 
 build_rootfs rv64 "$CROSS_COMPILE_64"
 build_rootfs rv32 "$CROSS_COMPILE_32" "$RV32_CFLAGS"
 
 log "全部完成！产物:"
-log "  rv64: $SCRIPT_DIR/rootfs_rv64.cpio.gz"
-log "  rv32: $SCRIPT_DIR/rootfs_rv32.cpio.gz"
+log "  rv64: rootfs_rv64.cpio.gz + rootfs_rv64_debuginfo.tar.gz"
+log "  rv32: rootfs_rv32.cpio.gz + rootfs_rv32_debuginfo.tar.gz"

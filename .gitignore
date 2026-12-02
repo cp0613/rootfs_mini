@@ -3,3 +3,7 @@ rootfs_rv64
 tmp
 rootfs_rv32.cpio.gz
 rootfs_rv64.cpio.gz
+debug_rv32
+debug_rv64
+rootfs_rv32_debuginfo.tar.gz
+rootfs_rv64_debuginfo.tar.gz
